@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.9", "3.12"]
+    runs-on: ${{ matrix.os }}
+    env:
+      # 借鉴 TencentCloud/Octop #2869 的教训: Windows 上把 UTF-8 模式关掉跑测试,
+      # 才能复现 cp936 / cp1252 这类"默认编码不是 UTF-8"的回归。
+      PYTHONUTF8: "0"
+      # 测试里的中文输出靠它写进管道（和 PYTHONUTF8 是两回事）
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: 运行测试
+        shell: bash
+        run: python -m unittest discover -s tests -v
+      - name: CLI 冒烟
+        shell: bash
+        run: python zipfix.py --help
+
+  encoding-guard:
+    # Python 3.10+ 的 PEP 597 开关: 任何 open()/read_text() 没写 encoding 都直接报错。
+    # 只在 3.10+ 有效, 所以单独一个 job。
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "0"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 隐式编码检查 (-X warn_default_encoding)
+        shell: bash
+        run: python -X warn_default_encoding -W error::EncodingWarning -m unittest discover -s tests -v
