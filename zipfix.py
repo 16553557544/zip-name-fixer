@@ -10,9 +10,14 @@
     python zipfix.py check <压缩包>            只报有几处乱码, 有问题退出码=1
     python zipfix.py fix   <压缩包> [-o 新文件] 生成修好的压缩包
     python zipfix.py fix   <压缩包> --inplace  直接覆盖原文件
+    python zipfix.py extract <压缩包> [-d 目录] [--expect 通配符]
+                                              按修好的名字解压, 解压后自检名字
+    python zipfix.py check-dir <目录> [--expect 通配符]
+                                              预检已解压目录: 名字是否仍像乱码
 """
 
 import argparse
+import fnmatch
 import io
 import os
 import sys
@@ -131,6 +136,17 @@ def best_guess(name_bytes):
     return best
 
 
+def fixed_name(info):
+    """返回 (修好后的名字, 命中的编码)。不需要修时编码为 None。"""
+    if info.flag_bits & 0x800:
+        return info.filename, None  # 已标明 UTF-8, 不用管
+    b = raw_bytes(info.filename, info.flag_bits)
+    new, enc, new_score = best_guess(b)
+    if new_score - score(info.filename) >= MIN_GAIN and new != info.filename:
+        return new, enc
+    return info.filename, None
+
+
 def analyse(path):
     """返回需要改名的条目列表。"""
     changes = []
@@ -138,14 +154,80 @@ def analyse(path):
         for info in zf.infolist():
             if info.filename.endswith("/"):
                 continue
-            b = raw_bytes(info.filename, info.flag_bits)
-            if info.flag_bits & 0x800:
-                continue  # 已标明 UTF-8, 不用管
-            new, enc, new_score = best_guess(b)
-            old_score = score(info.filename)
-            if new_score - old_score >= MIN_GAIN and new != info.filename:
+            new, enc = fixed_name(info)
+            if enc is not None:
                 changes.append((info, new, enc))
     return changes
+
+
+def looks_garbled(name):
+    """粗判一个已经解压到磁盘上的文件名是否还像乱码。
+
+    判据: 出现 CP437 误读留下的"拉丁重音字母 / 希腊字母 / 制表符框线 / 方块 / 替换符 / 私用区"
+    字符 (正常的中文、日文、韩文文件名不会落到这些区间)。用来做解压后的预检 ——
+    一旦猜错了代码页, 解出来的名字还是这副样子, 就该提示用户换 7-Zip -mcp 重试。
+    """
+    base = str(name).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    if not base:
+        return False
+    bad = 0
+    total = 0
+    for ch in base:
+        if ch in " ._-":
+            continue
+        total += 1
+        code = ord(ch)
+        if (0x00A0 <= code <= 0x024F       # Latin-1 补充 / 拉丁扩展: ô · û î â ...
+                or 0x0370 <= code <= 0x03FF    # 希腊字母: Ω Γ ...
+                or 0x2500 <= code <= 0x259F    # 制表符框线 + 方块: ╓╨╬─ ▓
+                or code == 0xFFFD              # 替换符
+                or 0xE000 <= code <= 0xF8FF):  # 私用区
+            bad += 1
+    return bad >= 2 and bad * 3 >= total
+
+
+def mcp_hint(archive_name=None):
+    """7-Zip 用 -mcp 指定文件名代码页的兜底提示。
+
+    来自 Elysium-Translations #1 的讨论: 7-Zip 19.00+ 的 -mcp 只对没标 UTF-8 标志位的包生效,
+    已标标志位时是空操作; Bandizip 界面里叫 Code page; Windows 自带的 Expand-Archive /
+    tar.exe 做不到。
+    """
+    name = archive_name or "压缩包.zip"
+    return (
+        "可以改用 7-Zip（19.00 以上，更老版本对 zip 不认 -mcp）指定代码页，解压到一个干净的空目录：\n"
+        "    7z x \"%s\" -mcp=932   # 日文 Shift-JIS\n"
+        "    7z x \"%s\" -mcp=936   # 简体中文 GBK\n"
+        "    7z x \"%s\" -mcp=949   # 韩文\n"
+        "  包已经标了 UTF-8 标志位时 -mcp 不起作用（也不需要）；Bandizip 在界面里叫 Code page；\n"
+        "  Windows 自带的 Expand-Archive / tar.exe 做不到这个切换。"
+    ) % (name, name, name)
+
+
+def safe_join(root, name):
+    """把 zip 内的名字安全地拼到 root 下, 拒绝 ../ 和绝对路径 (zip-slip)。"""
+    parts = [p for p in str(name).replace("\\", "/").split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts) or ":" in parts[0]:
+        raise ValueError("不安全的条目路径: %r" % (name,))
+    return os.path.join(root, *parts)
+
+
+def _safe_console():
+    """Windows 下把输出重定向到文件/管道时, 默认代码页可能写不出某些字符, 这里统一
+    把 errors 改成 replace, 避免打印到一半 UnicodeEncodeError 崩掉。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="replace")
+            except (ValueError, OSError, io.UnsupportedOperation):
+                pass
+
+
+def _match_expect(names, expect):
+    """统计符合预期通配符的文件名（整条相对路径或纯文件名匹配都算）。"""
+    return [n for n in names
+            if fnmatch.fnmatch(n, expect) or fnmatch.fnmatch(os.path.basename(n), expect)]
 
 
 def cmd_list(path):
@@ -200,6 +282,101 @@ def cmd_fix(path, out, inplace):
     return 0
 
 
+def _post_check(names, archive, expect):
+    """解压后自检: 名字是否仍像乱码 / 有没有符合预期的文件。返回 0 正常, 1 需要给提示。"""
+    bad = [n for n in names if looks_garbled(n)]
+    need_hint = False
+    if names and len(bad) == len(names):
+        print("  ! 解出来的 %d 个文件名仍然全部像乱码。" % len(bad))
+        need_hint = True
+    elif bad:
+        print("  ! 有 %d / %d 个名字看起来仍然可疑（例如 %s）。" % (len(bad), len(names), bad[0]))
+        need_hint = True
+    if expect:
+        matched = _match_expect(names, expect)
+        if matched:
+            print("  符合预期模式 %s 的文件: %d 个" % (expect, len(matched)))
+        else:
+            print("  ! 没有任何解出来的文件名匹配预期模式: %s" % expect)
+            need_hint = True
+    if need_hint:
+        print(mcp_hint(os.path.basename(archive)))
+        return 1
+    return 0
+
+
+def cmd_extract(path, dest, expect):
+    """按修好的名字把包解到目录（默认 <原名>_extracted），并做一次名字自检。"""
+    if dest is None:
+        dest = os.path.splitext(path)[0] + "_extracted"
+    if os.path.exists(dest):
+        if not os.path.isdir(dest):
+            print("目标路径不是目录: %s" % dest, file=sys.stderr)
+            return 2
+        if os.listdir(dest):
+            print("目标目录不是空的: %s（换一个 -d 目录，或先清空）" % dest, file=sys.stderr)
+            return 2
+
+    os.makedirs(dest, exist_ok=True)
+    renamed = 0
+    names = []
+    with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            name, enc = fixed_name(info)
+            if enc is not None:
+                renamed += 1
+            try:
+                target = safe_join(dest, name)
+            except ValueError as exc:
+                print("  ! 跳过 %s" % exc, file=sys.stderr)
+                continue
+            if info.filename.endswith("/") or name.replace("\\", "/").endswith("/"):
+                os.makedirs(target, exist_ok=True)
+                continue
+            parent = os.path.dirname(target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as out:
+                out.write(src.read())
+            names.append(name)
+
+    print("已解压 %d 个文件到: %s（其中按修复后的名字写出 %d 个）" % (len(names), dest, renamed))
+    return _post_check(names, path, expect)
+
+
+def cmd_check_dir(directory, expect):
+    """预检一个已经解压出来的目录: 文件名是否还像乱码 / 是否符合预期。退出码 1 = 有问题。"""
+    names = []
+    for root, dirs, files in os.walk(directory):
+        for fn in files + dirs:
+            rel = os.path.relpath(os.path.join(root, fn), directory)
+            names.append(rel.replace(os.sep, "/"))
+    if not names:
+        print("目录是空的: %s" % directory)
+        return 0
+
+    bad = [n for n in names if looks_garbled(n)]
+    ok = True
+    if bad:
+        ok = False
+        print("发现 %d / %d 个文件名像乱码，例如:" % (len(bad), len(names)))
+        for n in bad[:5]:
+            print("  " + n)
+        print(mcp_hint())
+    else:
+        print("没有发现像乱码的文件名（共 %d 个）。" % len(names))
+
+    if expect is not None:
+        matched = _match_expect(names, expect)
+        if matched:
+            print("符合预期模式 %s 的文件: %d 个" % (expect, len(matched)))
+        else:
+            ok = False
+            print("没有任何文件名匹配预期模式: %s" % expect)
+            print(mcp_hint())
+    return 0 if ok else 1
+
+
 def main():
     ap = argparse.ArgumentParser(
         prog="zipfix",
@@ -215,7 +392,22 @@ def main():
     p.add_argument("-o", "--out", help="输出文件路径")
     p.add_argument("--inplace", action="store_true", help="直接覆盖原文件")
 
+    p = sub.add_parser("extract", help="按修好的名字解压到目录，并在解压后自检名字")
+    p.add_argument("archive")
+    p.add_argument("-d", "--dest", help="目标目录（默认 <原名>_extracted）")
+    p.add_argument("--expect", help="预期文件名通配符（如 *.patch）：没有文件匹配就给出 7-Zip -mcp 提示")
+
+    p = sub.add_parser("check-dir", help="预检一个已解压目录：文件名是否仍像乱码")
+    p.add_argument("directory")
+    p.add_argument("--expect", help="预期文件名通配符")
+
     args = ap.parse_args()
+    if args.cmd == "check-dir":
+        if not os.path.isdir(args.directory):
+            print("找不到目录: %s" % args.directory, file=sys.stderr)
+            return 2
+        return cmd_check_dir(args.directory, args.expect)
+
     if not os.path.exists(args.archive):
         print("找不到文件: %s" % args.archive, file=sys.stderr)
         return 2
@@ -225,6 +417,8 @@ def main():
             return cmd_list(args.archive)
         if args.cmd == "check":
             return cmd_check(args.archive)
+        if args.cmd == "extract":
+            return cmd_extract(args.archive, args.dest, args.expect)
         return cmd_fix(args.archive, args.out, args.inplace)
     except zipfile.BadZipFile:
         print("这不是一个有效的 zip 文件: %s" % args.archive, file=sys.stderr)
@@ -232,4 +426,5 @@ def main():
 
 
 if __name__ == "__main__":
+    _safe_console()
     sys.exit(main())
